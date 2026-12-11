@@ -1,7 +1,8 @@
 // worker.js
 
-let db;
-let sqlite3;
+let db = null;
+let sqlite3 = null;
+const DB_FILENAME = 'visor_csv_masivo.sqlite3';
 
 // --- SYSTEM INITIALIZATION ---
 (async function init() {
@@ -12,51 +13,71 @@ let sqlite3;
         postMessage({ type: 'log', msg: '⏳ Initializing WASM module...' });
         sqlite3 = await self.sqlite3InitModule();
         
-        try {
-            db = new sqlite3.oo1.OpfsDb('/visor_csv_masivo.sqlite3');
-            postMessage({ type: 'log', msg: '✅ Database mounted on disk (OPFS).' });
-        } catch (opfsErr) {
-            postMessage({ type: 'log', msg: '⚠️ OPFS unavailable. Falling back to RAM.' });
-            db = new sqlite3.oo1.DB('/visor_csv_masivo.sqlite3', 'ct');
-        }
-
+        await mountFreshDatabase();
         postMessage({ type: 'ready' });
     } catch (err) {
         postMessage({ type: 'error', msg: 'Failed to start SQLite: ' + err.message });
     }
 })();
 
+// Cierra la BD previa, elimina el fichero físico en OPFS para evitar fragmentación y monta una limpia
+async function mountFreshDatabase() {
+    if (db) {
+        try { db.close(); } catch (e) {}
+        db = null;
+    }
+
+    try {
+        if (navigator.storage && navigator.storage.getDirectory) {
+            const root = await navigator.storage.getDirectory();
+            try {
+                await root.removeEntry(DB_FILENAME);
+            } catch (e) {
+                // El archivo aún no existía, ignoramos
+            }
+        }
+        db = new sqlite3.oo1.OpfsDb('/' + DB_FILENAME);
+        postMessage({ type: 'log', msg: '✅ Clean database mounted on disk (OPFS).' });
+    } catch (opfsErr) {
+        postMessage({ type: 'log', msg: '⚠️ OPFS unavailable. Falling back to RAM.' });
+        db = new sqlite3.oo1.DB('/' + DB_FILENAME, 'ct');
+    }
+}
+
 // --- MESSAGE RECEPTION FROM UI ---
 self.onmessage = async function(e) {
     const { action, payload } = e.data;
-    if (!db) return;
+    if (!sqlite3) return;
     try {
         if (action === 'analyze_file') {
             const file = payload;
             const fileSize = file.size; 
             
+            // 1. Limpieza completa del archivo OPFS previo
+            await mountFreshDatabase();
+
             postMessage({ type: 'log', msg: 'Sampling file to detect encoding and structure...' });
             
-            // 1. Detectar codificación automáticamente (UTF-8 vs Windows-1252)
+            // 2. Detectar codificación (UTF-8 vs Windows-1252)
             const encoding = await detectEncoding(file);
             postMessage({ type: 'log', msg: `🔤 Encoding detected: [ ${encoding.toUpperCase()} ]` });
 
-            // 2. Obtener muestra con la codificación correcta
+            // 3. Obtener muestra a nivel de bytes
             const sampleLines = await getCSVSample(file, 100, encoding);
             
-            // 3. Detectar delimitador
+            // 4. Detectar delimitador
             const delimiter = detectDelimiter(sampleLines);
             let delimiterName = delimiter === '\t' ? 'Tab (\\t)' : delimiter;
             postMessage({ type: 'log', msg: `🔍 Automatic delimiter detected: [ ${delimiterName} ]` });
 
-            // 4. Analizar esquema
+            // 5. Analizar esquema y crear tabla sin índices secundarios ni AUTOINCREMENT innecesario
             const schema = analyzeSample(sampleLines, delimiter);
             postMessage({ type: 'log', msg: `Schema detected. Columns: ${schema.columns.length}, Header: ${schema.hasHeader ? 'Yes' : 'No'}` });
             
             createTable(schema);
             postMessage({ type: 'schema_ready', data: schema });
             
-            // 5. Importar usando la codificación detectada
+            // 6. Importación masiva optimizada
             await startMassiveImport(file, schema, fileSize, delimiter, encoding);
         }
         if (action === 'query_data') handleQuery(payload);
@@ -67,24 +88,21 @@ self.onmessage = async function(e) {
 };
 
 // ==========================================
-// CORE FUNCTIONS (Encoding, Reading & Analysis)
+// CORE FUNCTIONS (Encoding, Fast Parsing & Analysis)
 // ==========================================
 
-// Detecta si el archivo es UTF-8 válido; si tiene bytes ANSI/Latin-1 (como ¦ \xa6), usa windows-1252
 async function detectEncoding(file) {
     const slice = file.slice(0, 65536);
     const buffer = await slice.arrayBuffer();
     const bytes = new Uint8Array(buffer);
     
-    // Si el corte de 64KB cayó justo a mitad de un carácter UTF-8 de varios bytes,
-    // retrocedemos esos bytes sueltos del final para no provocar un falso error.
     let end = bytes.length;
     if (end === 65536) {
         while (end > 0 && (bytes[end - 1] & 0xC0) === 0x80) {
-            end--; // Retrocede bytes de continuación (10xxxxxx)
+            end--;
         }
         if (end > 0 && (bytes[end - 1] & 0x80) !== 0) {
-            end--; // Retrocede el byte de inicio multibyte (11xxxxxx)
+            end--;
         }
     }
 
@@ -97,7 +115,16 @@ async function detectEncoding(file) {
     }
 }
 
+// Fast-path: si la línea no tiene comillas, usa split() nativo en C++
 function parseCSVLine(text, separator = ',') {
+    if (text.indexOf('"') === -1) {
+        const parts = text.split(separator);
+        for (let i = 0; i < parts.length; i++) {
+            parts[i] = parts[i].trim();
+        }
+        return parts;
+    }
+
     const result = [];
     let current = '';
     let inQuotes = false;
@@ -163,26 +190,52 @@ function detectDelimiter(lines) {
     return bestDelimiter;
 }
 
+// Lectura de muestra directa por bytes
 async function getCSVSample(file, maxLines, encoding) {
-    const stream = file.stream().pipeThrough(new TextDecoderStream(encoding));
-    const reader = stream.getReader();
-    let buffer = '';
+    const reader = file.stream().getReader();
+    const decoder = new TextDecoder(encoding);
     const lines = [];
+    let leftover = new Uint8Array(0);
+
     while (true) {
         const { done, value } = await reader.read();
         if (done) break;
-        buffer += value;
-        const parts = buffer.split(/\r?\n/);
-        buffer = parts.pop();
-        for (const line of parts) {
-            if (line.trim() !== '') lines.push(line);
-            if (lines.length >= maxLines) {
-                reader.cancel();
-                return lines;
+
+        let chunk = value;
+        if (leftover.length > 0) {
+            const combined = new Uint8Array(leftover.length + value.length);
+            combined.set(leftover, 0);
+            combined.set(value, leftover.length);
+            chunk = combined;
+            leftover = new Uint8Array(0);
+        }
+
+        const lastNewline = chunk.lastIndexOf(0x0A);
+        if (lastNewline === -1) {
+            leftover = chunk;
+            continue;
+        }
+
+        const text = decoder.decode(chunk.subarray(0, lastNewline));
+        leftover = chunk.subarray(lastNewline + 1);
+
+        const parts = text.split('\n');
+        for (let i = 0; i < parts.length; i++) {
+            const line = parts[i].endsWith('\r') ? parts[i].slice(0, -1) : parts[i];
+            if (line.trim() !== '') {
+                lines.push(line);
+                if (lines.length >= maxLines) {
+                    reader.cancel();
+                    return lines;
+                }
             }
         }
     }
-    if (buffer.trim() !== '') lines.push(buffer);
+
+    if (leftover.length > 0) {
+        const text = decoder.decode(leftover).trim();
+        if (text !== '') lines.push(text);
+    }
     return lines;
 }
 
@@ -245,11 +298,9 @@ function analyzeSample(lines, delimiter) {
     if (hasHeader) {
         const usedNames = new Set();
         headers = rows[0].map((h, i) => {
-            // Permitimos letras acentuadas (À-ÿ), números y guiones bajos
             let cleanH = h.trim().replace(/\s+/g, '_').replace(/[^a-zA-Z0-9_À-ÿ]/g, '');
             if (/^\d/.test(cleanH) || cleanH === '') cleanH = `col_${i}`;
             
-            // Evitar nombres de columna duplicados
             let finalName = cleanH;
             let counter = 1;
             while (usedNames.has(finalName.toLowerCase())) {
@@ -280,167 +331,93 @@ function analyzeSample(lines, delimiter) {
 }
 
 function createTable(schema) {
-    db.exec(`DROP TABLE IF EXISTS csv_data;`);
+    // INTEGER PRIMARY KEY (sin AUTOINCREMENT) usa directamente el rowid nativo de SQLite, mucho más rápido
     const createCols = schema.columns.map(c => `"${c.name}" ${c.sqliteType}`).join(', ');
-    db.exec(`CREATE TABLE csv_data (csvv_internal_id INTEGER PRIMARY KEY AUTOINCREMENT, ${createCols});`);
+    db.exec(`CREATE TABLE csv_data (csvv_internal_id INTEGER PRIMARY KEY, ${createCols});`);
 }
 
 // ==========================================
-// MASSIVE IMPORT
+// ULTRA-FAST MASSIVE IMPORT
 // ==========================================
 
 async function startMassiveImport(file, schema, fileSize, delimiter, encoding) {
-    postMessage({ type: 'log', msg: '🚀 Starting massive import...' });
-    
-    const stream = file.stream().pipeThrough(new TextDecoderStream(encoding));
-    const reader = stream.getReader();
-    
-    let buffer = '';
+    const startTime = performance.now();
+    postMessage({ type: 'log', msg: '🚀 Starting high-speed import...' });
+
+    // 1. PRAGMAs agresivos para máxima velocidad de escritura en SQLite WASM / OPFS
+    db.exec(`
+        PRAGMA journal_mode = OFF;
+        PRAGMA synchronous = OFF;
+        PRAGMA temp_store = MEMORY;
+        PRAGMA cache_size = -64000;
+        PRAGMA locking_mode = EXCLUSIVE;
+    `);
+
+    const numCols = schema.columns.length;
+    const colNames = schema.columns.map(c => `"${c.name}"`).join(', ');
+    const singleRowPlaceholders = `(${Array(numCols).fill('?').join(',')})`;
+
+    // 2. Inserciones multi-fila respetando el límite de 32.766 parámetros de SQLite
+    const ROWS_PER_STMT = Math.max(1, Math.min(500, Math.floor(32000 / numCols)));
+    const multiPlaceholders = Array(ROWS_PER_STMT).fill(singleRowPlaceholders).join(',');
+
+    const multiInsertSQL = `INSERT INTO csv_data (${colNames}) VALUES ${multiPlaceholders}`;
+    const singleInsertSQL = `INSERT INTO csv_data (${colNames}) VALUES ${singleRowPlaceholders}`;
+
+    const multiStmt = db.prepare(multiInsertSQL);
+    const singleStmt = db.prepare(singleInsertSQL);
+
+    // 3. Una única transacción gigante para toda la importación
+    db.exec('BEGIN TRANSACTION;');
+
+    const reader = file.stream().getReader();
+    const decoder = new TextDecoder(encoding);
+
+    let leftover = new Uint8Array(0);
     let isFirstLine = true;
     let totalInserted = 0;
-    
-    let charsProcessed = 0; 
-    const estimatedTotalChars = fileSize || 1; 
-    
-    const BATCH_SIZE = 5000;
-    let batchValues = [];
+    let bytesProcessed = 0;
+    const totalBytes = fileSize || 1;
+    let lastReportTime = performance.now();
 
-    const colNames = schema.columns.map(c => `"${c.name}"`).join(', ');
-    const placeholders = schema.columns.map(() => '?').join(', ');
-    const insertSQL = `INSERT INTO csv_data (${colNames}) VALUES (${placeholders})`;
-    
-    let stmt;
+    // Buffer plano reutilizable para evitar presión sobre el Garbage Collector
+    const batchSizeParams = ROWS_PER_STMT * numCols;
+    const flatParams = new Array(batchSizeParams);
+    let paramIdx = 0;
+    let rowsInBatch = 0;
 
-    const flushBatch = async () => {
-        if (batchValues.length === 0) return;
-        db.exec('BEGIN TRANSACTION;');
-        stmt = db.prepare(insertSQL);
-        
-        for (const row of batchValues) {
-            const paddedRow = Array(schema.columns.length).fill(null);
-            for (let i = 0; i < Math.min(row.length, schema.columns.length); i++) {
-                paddedRow[i] = row[i] || null;
-            }
-            stmt.bind(paddedRow).step();
-            stmt.reset();
+    const pushRow = (line) => {
+        if (line.length === 0) return;
+
+        if (isFirstLine) {
+            isFirstLine = false;
+            if (schema.hasHeader) return;
         }
-        
-        stmt.finalize();
-        db.exec('COMMIT;');
-        
-        totalInserted += batchValues.length;
-        batchValues = [];
-        
-        let percent = (charsProcessed / estimatedTotalChars) * 100;
-        if (percent > 99.9 && charsProcessed < estimatedTotalChars) percent = 99.9; 
-        if (percent > 100) percent = 100;
 
-        postMessage({ 
-            type: 'log', 
-            msg: `⚙️ Imported ${totalInserted.toLocaleString()} rows. ${percent.toFixed(1)}% completed.` 
-        });
+        const parsed = parseCSVLine(line, delimiter);
+        const len = parsed.length;
 
-        postMessage({ 
-            type: 'progress', 
-            data: { rows: totalInserted, percent: percent.toFixed(1) } 
-        });
-        
-        await new Promise(resolve => setTimeout(resolve, 0));
+        for (let i = 0; i < numCols; i++) {
+            const val = i < len ? parsed[i] : '';
+            flatParams[paramIdx++] = val === '' ? null : val;
+        }
+        rowsInBatch++;
+
+        if (rowsInBatch === ROWS_PER_STMT) {
+            multiStmt.bind(flatParams).step();
+            multiStmt.reset();
+            totalInserted += ROWS_PER_STMT;
+            paramIdx = 0;
+            rowsInBatch = 0;
+        }
     };
 
-    while (true) {
-        const { done, value } = await reader.read();
-        
-        if (done) break;
-        
-        charsProcessed += value.length; 
-        buffer += value;
-        
-        const parts = buffer.split(/\r?\n/);
-        buffer = parts.pop();
-        
-        for (const line of parts) {
-            if (line.trim() === '') continue;
-            
-            if (isFirstLine && schema.hasHeader) {
-                isFirstLine = false;
-                continue;
-            }
-            isFirstLine = false;
+    try {
+        while (true) {
+            const { done, value } = await reader.read();
+            if (done) break;
 
-            batchValues.push(parseCSVLine(line, delimiter));
+            bytesProcessed += value.byteLength;
 
-            if (batchValues.length >= BATCH_SIZE) {
-                await flushBatch();
-            }
-        }
-    }
-    
-    if (buffer.trim() !== '') {
-        batchValues.push(parseCSVLine(buffer, delimiter));
-    }
-    
-    charsProcessed = estimatedTotalChars; 
-    await flushBatch();
-
-    postMessage({ type: 'log', msg: `✅ Import 100% completed. Total: ${totalInserted.toLocaleString()} records.` });
-    postMessage({ type: 'import_done' });
-}
-
-// ==========================================
-// SQL QUERIES
-// ==========================================
-
-function handleQuery(payload) {
-    const { column, value, limit, offset, sortCol, sortOrder } = payload;
-    let whereClause = '';
-    let bindArgs = [];
-    
-    if (value && value.trim() !== '') {
-        whereClause = ` WHERE "${column}" LIKE ?`;
-        bindArgs.push(`%${value}%`);
-    }
-
-    let total = 0;
-    db.exec({
-        sql: `SELECT COUNT(*) as count FROM csv_data` + whereClause,
-        bind: bindArgs,
-        rowMode: 'object',
-        callback: function(row) { total = row.count; }
-    });
-
-    let orderClause = 'ORDER BY csvv_internal_id ASC';
-    if (sortCol && sortOrder !== 'NONE') {
-        orderClause = `ORDER BY "${sortCol}" ${sortOrder}, csvv_internal_id ASC`;
-    }
-
-    const sql = `SELECT * FROM csv_data ${whereClause} ${orderClause} LIMIT ? OFFSET ?`;
-    const dataBindArgs = [...bindArgs, limit, offset];
-    
-    const rows = [];
-    db.exec({
-        sql: sql,
-        bind: dataBindArgs,
-        rowMode: 'object',
-        callback: function(row) { rows.push(row); }
-    });
-    
-    postMessage({ type: 'query_result', data: { rows: rows, total: total } });
-}
-
-function handleDistinct(payload) {
-    const { column } = payload;
-    const sql = `SELECT DISTINCT "${column}" AS val FROM csv_data WHERE "${column}" IS NOT NULL LIMIT 101`;
-    const rows = [];
-    db.exec({
-        sql: sql,
-        rowMode: 'object',
-        callback: function(row) { rows.push(row.val); }
-    });
-
-    if (rows.length > 100) {
-        postMessage({ type: 'distinct_result', data: { error: `Column '${column}' has more than 100 distinct values.` } });
-    } else {
-        postMessage({ type: 'distinct_result', data: { values: rows } });
-    }
-}
+            let chunk = value;
+            if (leftover.
