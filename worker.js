@@ -40,7 +40,7 @@ async function mountFreshDatabase() {
         postMessage({ type: 'log', msg: '✅ Clean database mounted on disk (OPFS).' });
     } catch (opfsErr) {
         postMessage({ type: 'log', msg: '⚠️ OPFS unavailable. Falling back to RAM.' });
-        db = new sqlite3.oo1.DB('/' + DB_FILENAME, 'ct');
+        db = new sqlite3.oo1.DB(':memory:', 'ct');
     }
 }
 
@@ -331,7 +331,7 @@ function analyzeSample(lines, delimiter) {
 }
 
 function createTable(schema) {
-    // INTEGER PRIMARY KEY (sin AUTOINCREMENT) usa directamente el rowid nativo de SQLite, mucho más rápido
+    db.exec(`DROP TABLE IF EXISTS csv_data;`);
     const createCols = schema.columns.map(c => `"${c.name}" ${c.sqliteType}`).join(', ');
     db.exec(`CREATE TABLE csv_data (csvv_internal_id INTEGER PRIMARY KEY, ${createCols});`);
 }
