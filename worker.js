@@ -3,6 +3,7 @@
 let db = null;
 let sqlite3 = null;
 const DB_FILENAME = 'visor_csv_masivo.sqlite3';
+const WORKER_VERSION = '1.0';
 
 // --- SYSTEM INITIALIZATION ---
 (async function init() {
@@ -14,7 +15,7 @@ const DB_FILENAME = 'visor_csv_masivo.sqlite3';
         sqlite3 = await self.sqlite3InitModule();
         
         await mountFreshDatabase();
-        postMessage({ type: 'ready' });
+        postMessage({ type: 'ready', data: { version: WORKER_VERSION } });
     } catch (err) {
         postMessage({ type: 'error', msg: 'Failed to start SQLite: ' + err.message });
     }
@@ -336,6 +337,28 @@ function createTable(schema) {
     db.exec(`CREATE TABLE csv_data (csvv_internal_id INTEGER PRIMARY KEY, ${createCols});`);
 }
 
+function formatDuration(ms) {
+    const totalSeconds = ms / 1000;
+    if (totalSeconds < 60) {
+        return `${totalSeconds.toFixed(2)}s`;
+    }
+
+    const hours = Math.floor(totalSeconds / 3600);
+    const minutes = Math.floor((totalSeconds % 3600) / 60);
+    const seconds = totalSeconds % 60;
+
+    if (hours > 0) {
+        const hText = `${hours} ${hours === 1 ? 'hour' : 'hours'}`;
+        const mText = `${minutes} ${minutes === 1 ? 'minute' : 'minutes'}`;
+        const sInt = Math.round(seconds);
+        const sText = `${sInt} ${sInt === 1 ? 'second' : 'seconds'}`;
+        return `${hText} ${mText} and ${sText}`;
+    }
+
+    const mText = `${minutes} ${minutes === 1 ? 'minute' : 'minutes'}`;
+    return `${mText} and ${seconds.toFixed(2)}s`;
+}
+
 // ==========================================
 // ULTRA-FAST MASSIVE IMPORT
 // ==========================================
@@ -502,8 +525,9 @@ async function startMassiveImport(file, schema, fileSize, delimiter, encoding) {
         singleStmt.finalize();
     }
 
-    const elapsedSec = ((performance.now() - startTime) / 1000).toFixed(2);
-    const rowsPerSec = Math.round(totalInserted / Math.max(0.01, (performance.now() - startTime) / 1000));
+    const elapsedMs = performance.now() - startTime;
+    const elapsedText = formatDuration(elapsedMs);
+    const rowsPerSec = Math.round(totalInserted / Math.max(0.01, elapsedMs / 1000));
 
     postMessage({ 
         type: 'progress', 
@@ -511,7 +535,7 @@ async function startMassiveImport(file, schema, fileSize, delimiter, encoding) {
     });
     postMessage({ 
         type: 'log', 
-        msg: `✅ Import 100% completed in ${elapsedSec}s (${rowsPerSec.toLocaleString()} rows/sec). Total: ${totalInserted.toLocaleString()} records.` 
+        msg: `✅ Import 100% completed in ${elapsedText} (${rowsPerSec.toLocaleString()} rows/sec). Total: ${totalInserted.toLocaleString()} records.` 
     });
     postMessage({ type: 'import_done' });
 }
