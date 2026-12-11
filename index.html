@@ -109,7 +109,7 @@
 
     <!-- HEADER AND MAIN CONTROLS -->
     <div class="panel">
-        <h1>BriskCSV ⚡</h1>
+        <h1 id="appTitle" style="display: inline-block; cursor: help;">BriskCSV ⚡</h1>
         <div class="controls">
             <input type="file" id="csvFileInput" accept=".csv" disabled title="Waiting for the database engine to start...">
             
@@ -216,6 +216,21 @@
             logConsole.textContent += `\n[${time}] ${msg}`;
             logConsole.scrollTop = logConsole.scrollHeight;
         }
+
+        async function updateAppTooltip(version) {
+            const titleEl = document.getElementById('appTitle');
+            let lastModText = 'Unknown';
+            try {
+                const res = await fetch('worker.js', { method: 'HEAD', cache: 'no-store' });
+                const lastModHeader = res.headers.get('Last-Modified');
+                if (lastModHeader) {
+                    lastModText = new Date(lastModHeader).toLocaleString();
+                }
+            } catch (e) {
+                // Si el servidor no expone la cabecera, se queda como Unknown
+            }
+            titleEl.title = `Worker v${version}\nLast modified: ${lastModText}`;
+        }
         
         // ==========================================
         // COMMUNICATION WITH WEB WORKER
@@ -241,7 +256,8 @@
                     break;
                 case 'ready':
                     fileInput.disabled = false;
-                    log('✅ System ready. Please select a CSV file.');
+                    updateAppTooltip(data?.version || '1.0');
+                    log(`✅ System ready (Worker v${data?.version || '1.0'}). Please select a CSV file.`);
                     break;
                 case 'schema_ready':
                     setupTableUI(data);
