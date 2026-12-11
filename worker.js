@@ -378,7 +378,7 @@ async function startMassiveImport(file, schema, fileSize, delimiter, encoding) {
     let totalInserted = 0;
     let bytesProcessed = 0;
     const totalBytes = fileSize || 1;
-    let lastReportTime = performance.now();
+    let lastReportedPercent = 0;
 
     // Buffer plano reutilizable para evitar presión sobre el Garbage Collector
     const batchSizeParams = ROWS_PER_STMT * numCols;
@@ -420,4 +420,156 @@ async function startMassiveImport(file, schema, fileSize, delimiter, encoding) {
             bytesProcessed += value.byteLength;
 
             let chunk = value;
-            if (leftover.
+            if (leftover.length > 0) {
+                const combined = new Uint8Array(leftover.length + value.length);
+                combined.set(leftover, 0);
+                combined.set(value, leftover.length);
+                chunk = combined;
+                leftover = new Uint8Array(0);
+            }
+
+            // Buscamos el último salto de línea (0x0A) directamente en los bytes
+            const lastNewline = chunk.lastIndexOf(0x0A);
+            if (lastNewline === -1) {
+                leftover = chunk;
+                continue;
+            }
+
+            // Decodificamos todo el bloque de líneas completas de una sola vez
+            const text = decoder.decode(chunk.subarray(0, lastNewline));
+            leftover = chunk.subarray(lastNewline + 1);
+
+            let lineStart = 0;
+            let nlIdx = text.indexOf('\n', lineStart);
+            while (nlIdx !== -1) {
+                let lineEnd = nlIdx;
+                if (lineEnd > lineStart && text.charCodeAt(lineEnd - 1) === 13) { // '\r'
+                    lineEnd--;
+                }
+                if (lineEnd > lineStart) {
+                    pushRow(text.slice(lineStart, lineEnd));
+                }
+                lineStart = nlIdx + 1;
+                nlIdx = text.indexOf('\n', lineStart);
+            }
+            if (lineStart < text.length) {
+                let lineEnd = text.length;
+                if (text.charCodeAt(lineEnd - 1) === 13) lineEnd--;
+                if (lineEnd > lineStart) {
+                    pushRow(text.slice(lineStart, lineEnd));
+                }
+            }
+
+            // Reporte de progreso cada 0.5%
+            const percent = Math.min(99.9, (bytesProcessed / totalBytes) * 100);
+            if (percent - lastReportedPercent >= 0.5) {
+                postMessage({ 
+                    type: 'progress', 
+                    data: { rows: totalInserted + rowsInBatch, percent: percent.toFixed(1) } 
+                });
+                lastReportedPercent = percent;
+            }
+        }
+
+        // Procesar última línea restante si el archivo no terminaba en salto de línea
+        if (leftover.length > 0) {
+            const lastLine = decoder.decode(leftover).trim();
+            if (lastLine.length > 0) {
+                pushRow(lastLine);
+            }
+        }
+
+        // Vaciar las filas sobrantes que no completaron un bloque multi-fila
+        if (rowsInBatch > 0) {
+            const singleRow = new Array(numCols);
+            for (let r = 0; r < rowsInBatch; r++) {
+                const offset = r * numCols;
+                for (let c = 0; c < numCols; c++) {
+                    singleRow[c] = flatParams[offset + c];
+                }
+                singleStmt.bind(singleRow).step();
+                singleStmt.reset();
+            }
+            totalInserted += rowsInBatch;
+        }
+
+        db.exec('COMMIT;');
+    } catch (err) {
+        try { db.exec('ROLLBACK;'); } catch (e) {}
+        throw err;
+    } finally {
+        multiStmt.finalize();
+        singleStmt.finalize();
+    }
+
+    const elapsedSec = ((performance.now() - startTime) / 1000).toFixed(2);
+    const rowsPerSec = Math.round(totalInserted / Math.max(0.01, (performance.now() - startTime) / 1000));
+
+    postMessage({ 
+        type: 'progress', 
+        data: { rows: totalInserted, percent: '100.0' } 
+    });
+    postMessage({ 
+        type: 'log', 
+        msg: `✅ Import 100% completed in ${elapsedSec}s (${rowsPerSec.toLocaleString()} rows/sec). Total: ${totalInserted.toLocaleString()} records.` 
+    });
+    postMessage({ type: 'import_done' });
+}
+
+// ==========================================
+// SQL QUERIES
+// ==========================================
+
+function handleQuery(payload) {
+    const { column, value, limit, offset, sortCol, sortOrder } = payload;
+    let whereClause = '';
+    let bindArgs = [];
+    
+    if (value && value.trim() !== '') {
+        whereClause = ` WHERE "${column}" LIKE ?`;
+        bindArgs.push(`%${value}%`);
+    }
+
+    let total = 0;
+    db.exec({
+        sql: `SELECT COUNT(*) as count FROM csv_data` + whereClause,
+        bind: bindArgs,
+        rowMode: 'object',
+        callback: function(row) { total = row.count; }
+    });
+
+    let orderClause = 'ORDER BY csvv_internal_id ASC';
+    if (sortCol && sortOrder !== 'NONE') {
+        orderClause = `ORDER BY "${sortCol}" ${sortOrder}, csvv_internal_id ASC`;
+    }
+
+    const sql = `SELECT * FROM csv_data ${whereClause} ${orderClause} LIMIT ? OFFSET ?`;
+    const dataBindArgs = [...bindArgs, limit, offset];
+    
+    const rows = [];
+    db.exec({
+        sql: sql,
+        bind: dataBindArgs,
+        rowMode: 'object',
+        callback: function(row) { rows.push(row); }
+    });
+    
+    postMessage({ type: 'query_result', data: { rows: rows, total: total } });
+}
+
+function handleDistinct(payload) {
+    const { column } = payload;
+    const sql = `SELECT DISTINCT "${column}" AS val FROM csv_data WHERE "${column}" IS NOT NULL LIMIT 101`;
+    const rows = [];
+    db.exec({
+        sql: sql,
+        rowMode: 'object',
+        callback: function(row) { rows.push(row.val); }
+    });
+
+    if (rows.length > 100) {
+        postMessage({ type: 'distinct_result', data: { error: `Column '${column}' has more than 100 distinct values.` } });
+    } else {
+        postMessage({ type: 'distinct_result', data: { values: rows } });
+    }
+}
